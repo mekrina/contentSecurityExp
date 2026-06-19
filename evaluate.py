@@ -10,7 +10,8 @@ import sys
 from base64 import b64encode
 import tempfile
 from argparse import Namespace
-import utils as avhubert_utils
+import importlib.util
+import av_hubert.avhubert  # noqa: F401
 from av_hubert.fairseq.fairseq import checkpoint_utils, options, tasks
 import av_hubert.fairseq.fairseq.utils as fairseq_utils
 from av_hubert.fairseq.fairseq.dataclass.configs import GenerationConfig
@@ -20,9 +21,19 @@ import shutil
 #from av_hubert.avhubert import utils as avhubert_utils
 import soundfile as sf
 import json
+import torch
 import torch.nn.functional as F
 from sklearn import metrics
+from python_speech_features import logfbank
 import argparse
+
+
+_avhubert_utils_spec = importlib.util.spec_from_file_location(
+    "avhubert_utils_local",
+    osp.join(osp.dirname(__file__), "av_hubert", "avhubert", "utils.py"),
+)
+avhubert_utils = importlib.util.module_from_spec(_avhubert_utils_spec)
+_avhubert_utils_spec.loader.exec_module(avhubert_utils)
 
 
 def calc_cos_dist(feat1,feat2,vshift=15):
@@ -124,6 +135,8 @@ def evaluate_auc(args):
     outputs=[]
     labels=[]
     for video_item in tqdm(video_list):
+        if not video_item.strip():
+            continue
         video_path=osp.join(video_root,video_item.split(' ')[0])
         video_label=video_item.split(' ')[1]
         mouth_roi_path=video_path.replace(video_root,cropped_mouth_dir)

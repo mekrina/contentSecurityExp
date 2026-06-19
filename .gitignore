@@ -1,0 +1,7 @@
+data/
+tmp/
+**/__pycache__/
+**.pyc
+checkpoints/
+output/
+.vscode/
