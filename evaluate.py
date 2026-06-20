@@ -7,11 +7,41 @@ from tqdm import tqdm
 import os
 import os.path as osp
 import sys
+import types
 from base64 import b64encode
 import tempfile
 from argparse import Namespace
 import importlib.util
+
+
+def _install_tensorboard_stub():
+    if "torch.utils.tensorboard" in sys.modules:
+        return
+
+    tensorboard_stub = types.ModuleType("torch.utils.tensorboard")
+
+    class SummaryWriter:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def __getattr__(self, name):
+            def no_op(*args, **kwargs):
+                return None
+            return no_op
+
+        def close(self):
+            return None
+
+    tensorboard_stub.SummaryWriter = SummaryWriter
+    sys.modules["torch.utils.tensorboard"] = tensorboard_stub
+
+
+_install_tensorboard_stub()
+_original_argv = sys.argv[:]
+if len(sys.argv) == 1:
+    sys.argv.append("__avhubert_import__")
 import av_hubert.avhubert  # noqa: F401
+sys.argv = _original_argv
 from av_hubert.fairseq.fairseq import checkpoint_utils, options, tasks
 import av_hubert.fairseq.fairseq.utils as fairseq_utils
 from av_hubert.fairseq.fairseq.dataclass.configs import GenerationConfig
@@ -26,6 +56,12 @@ import torch.nn.functional as F
 from sklearn import metrics
 from python_speech_features import logfbank
 import argparse
+from video_classifier import build_alignment_features, load_alignment_classifier
+
+
+device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
+model = None
+task = None
 
 
 _avhubert_utils_spec = importlib.util.spec_from_file_location(
@@ -64,7 +100,7 @@ def extract_visual_feature(video_path,max_length):
         frames=frames[:int(fps*max_length)]
 
     frames = transform(frames)
-    frames = torch.FloatTensor(frames).unsqueeze(dim=0).unsqueeze(dim=0).cuda(0)
+    frames = torch.FloatTensor(frames).unsqueeze(dim=0).unsqueeze(dim=0).to(device)
     with torch.no_grad():
         feature, _, = model.extract_finetune(source={'video': frames, 'audio': None}, padding_mask=None, output_layer=None)
         feature = feature.squeeze(dim=0)
@@ -92,7 +128,7 @@ def extract_audio_feature(audio_path):
     assert sample_rate == 16_000 and len(wav_data.shape) == 1
     audio_feats = logfbank(wav_data, samplerate = sample_rate).astype(np.float32)  # [T, F]
     audio_feats = stacker(audio_feats, 4)
-    audio_feats=torch.FloatTensor(audio_feats).cuda(0)
+    audio_feats=torch.FloatTensor(audio_feats).to(device)
     with torch.no_grad():
         audio_feats = F.layer_norm(audio_feats, audio_feats.shape[1:])
     audio_feats=audio_feats.transpose(0,1).unsqueeze(dim=0)
@@ -105,7 +141,7 @@ def extract_audio_feature(audio_path):
     return feature
 
 tmp_dir = tempfile.mkdtemp()
-def evaluate_audio_visual_feature(mouth_roi_path,wav_path,max_length=50):
+def extract_audio_visual_features(mouth_roi_path, wav_path, max_length=50):
     #trim audio
     wav,sr=sf.read(wav_path)
     if len(wav)>sr*max_length:
@@ -116,45 +152,146 @@ def evaluate_audio_visual_feature(mouth_roi_path,wav_path,max_length=50):
 
     visual_feature=extract_visual_feature(mouth_roi_path,max_length)
     audio_feature=extract_audio_feature(wav_path)
+    return visual_feature, audio_feature
 
-    dist=calc_cos_dist(visual_feature.cpu(),audio_feature.cpu()) #cosine
+
+def score_audio_visual_features(visual_feature, audio_feature, vshift=15):
+    dist=calc_cos_dist(visual_feature.cpu(),audio_feature.cpu(),vshift=vshift) #cosine
     dist=dist.mean(axis = 0)
     dist=dist.max()
 
     return float(dist)
+
+
+def extract_alignment_features(mouth_roi_path, wav_path, max_length=50, vshift=15):
+    visual_feature, audio_feature = extract_audio_visual_features(
+        mouth_roi_path, wav_path, max_length=max_length
+    )
+    similarity_matrix = calc_cos_dist(
+        visual_feature.cpu(), audio_feature.cpu(), vshift=vshift
+    )
+    return build_alignment_features(similarity_matrix)
+
+
+def score_alignment_classifier(alignment_features, classifier, classifier_device=None):
+    if classifier_device is None:
+        classifier_device = device
+    features = torch.from_numpy(alignment_features).float().unsqueeze(0).to(classifier_device)
+    valid_mask = torch.ones(
+        features.shape[:2], dtype=torch.bool, device=classifier_device
+    )
+    with torch.no_grad():
+        logit = classifier(features, valid_mask)
+        real_prob = torch.sigmoid(logit).item()
+    return float(real_prob)
+
+
+def evaluate_audio_visual_feature(mouth_roi_path,wav_path,max_length=50,vshift=15):
+    visual_feature, audio_feature = extract_audio_visual_features(
+        mouth_roi_path, wav_path, max_length=max_length
+    )
+    return score_audio_visual_features(visual_feature, audio_feature, vshift=vshift)
+
+
+def evaluate_audio_visual_classifier(
+    mouth_roi_path, wav_path, classifier, max_length=50, vshift=15
+):
+    alignment_features = extract_alignment_features(
+        mouth_roi_path, wav_path, max_length=max_length, vshift=vshift
+    )
+    return score_alignment_classifier(alignment_features, classifier, classifier_device=device)
+
+
+def read_video_list(file_list):
+    samples = []
+    with open(file_list, 'r') as f:
+        for line in f:
+            line = line.strip()
+            if not line:
+                continue
+            parts = line.split()
+            if len(parts) < 2:
+                continue
+            samples.append((parts[0], int(parts[1])))
+    return samples
+
+
+def load_speech_model(checkpoint_path):
+    global model, task
+    user_dir = os.getcwd()
+    fairseq_utils.import_user_module(Namespace(user_dir=user_dir))
+    models, saved_cfg, task = checkpoint_utils.load_model_ensemble_and_task([checkpoint_path])
+    model = models[0]
+    if hasattr(models[0], 'decoder'):
+        print(f"Checkpoint: fine-tuned")
+        model = models[0].encoder.w2v_model
+    else:
+        print(f"Checkpoint: pre-trained w/o fine-tuning")
+    model.to(device)
+    model.eval()
+    return model, task
+
+
+def print_metrics(labels, outputs):
+    fpr,tpr,_ = metrics.roc_curve(labels,outputs)
+    auc=metrics.auc(fpr, tpr)
+    ap=metrics.average_precision_score(labels, outputs)
+    preds=(outputs >= 0.5).astype(np.int64)
+    acc=metrics.accuracy_score(labels, preds)
+    f1=metrics.f1_score(labels, preds, zero_division=0)
+    tn, fp, fn, tp = metrics.confusion_matrix(labels, preds, labels=[0, 1]).ravel()
+    false_positive_rate = fp / (fp + tn) if (fp + tn) > 0 else 0.0
+    false_negative_rate = fn / (fn + tp) if (fn + tp) > 0 else 0.0
+    print(len(outputs))
+    print('AUC:{}'.format(auc))
+    print('ACC:{}'.format(acc))
+    print('F1:{}'.format(f1))
+    print('AP:{}'.format(ap))
+    print('FPR:{}'.format(false_positive_rate))
+    print('FNR:{}'.format(false_negative_rate))
 
 def evaluate_auc(args):
     video_root=args.video_root
     file_list=args.file_list
     cropped_mouth_dir=args.mouth_dir
     max_length=args.max_length
+    vshift=args.vshift
 
-    with open(file_list,'r') as f:
-        video_list=f.read().split('\n')
+    video_list=read_video_list(file_list)
+    classifier=None
+    if args.classifier_checkpoint:
+        classifier, classifier_checkpoint = load_alignment_classifier(args.classifier_checkpoint, device=device)
+        checkpoint_vshift = classifier_checkpoint.get("vshift")
+        if checkpoint_vshift is not None and int(checkpoint_vshift) != vshift:
+            print(
+                f"Using vshift={checkpoint_vshift} from classifier checkpoint "
+                f"instead of requested vshift={vshift}."
+            )
+            vshift = int(checkpoint_vshift)
+        print(f"Classifier checkpoint: {args.classifier_checkpoint}")
 
     outputs=[]
     labels=[]
-    for video_item in tqdm(video_list):
-        if not video_item.strip():
-            continue
-        video_path=osp.join(video_root,video_item.split(' ')[0])
-        video_label=video_item.split(' ')[1]
+    for video_rel_path, video_label in tqdm(video_list):
+        video_path=osp.join(video_root,video_rel_path)
         mouth_roi_path=video_path.replace(video_root,cropped_mouth_dir)
         wav_path=mouth_roi_path.replace('.mp4','.wav')
         if not  ((osp.exists(mouth_roi_path) and osp.exists(wav_path))):
             continue
         #Extract visual and audio speech representations respectively and compute their cosine similarity
-        sim=evaluate_audio_visual_feature(mouth_roi_path,wav_path,max_length)
+        if classifier is None:
+            sim=evaluate_audio_visual_feature(mouth_roi_path,wav_path,max_length,vshift=vshift)
+        else:
+            sim=evaluate_audio_visual_classifier(
+                mouth_roi_path,wav_path,classifier,max_length=max_length,vshift=vshift
+            )
 
         outputs.append(sim)
         labels.append(int(video_label))
 
     outputs=np.asarray(outputs)
     labels=np.asarray(labels)
-    fpr,tpr,_ = metrics.roc_curve(labels,outputs)
-    auc=metrics.auc(fpr, tpr)
-    print(len(outputs))
-    print('AUC:{}'.format(auc))
+    print_metrics(labels, outputs)
 
 if __name__=='__main__':
     parser = argparse.ArgumentParser(description='Extracting facial landmarks', formatter_class=argparse.ArgumentDefaultsHelpFormatter)
@@ -163,21 +300,13 @@ if __name__=='__main__':
     parser.add_argument('--file_list',type=str,required=True,help='file list')
     parser.add_argument('--mouth_dir',type=str,required=True,help='cropped mouth dir')
     parser.add_argument('--max_length',type=int, default=50, help='maximum video length consumed by model')
+    parser.add_argument('--vshift',type=int, default=15, help='maximum offset frames for cosine window')
+    parser.add_argument('--classifier_checkpoint',type=str,default=None,
+                        help='optional video-level classifier checkpoint')
     parser.add_argument('--ffmpeg', type=str, default='/usr/bin/ffmpeg',
                         help='ffmpeg path')
     args = parser.parse_args()
 
-    ckpt_path = args.checkpoint_path
-    user_dir = os.getcwd()
-    fairseq_utils.import_user_module(Namespace(user_dir=user_dir))
-    models, saved_cfg, task = checkpoint_utils.load_model_ensemble_and_task([ckpt_path])
-    model = models[0]
-    if hasattr(models[0], 'decoder'):
-        print(f"Checkpoint: fine-tuned")
-        model = models[0].encoder.w2v_model
-    else:
-        print(f"Checkpoint: pre-trained w/o fine-tuning")
-    model.cuda()
-    model.eval()
+    load_speech_model(args.checkpoint_path)
 
     evaluate_auc(args)
