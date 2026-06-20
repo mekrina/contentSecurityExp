@@ -12,7 +12,11 @@ from torch.utils.data import DataLoader, Dataset
 from tqdm import tqdm
 
 import evaluate
-from video_classifier import AlignmentVideoClassifier, pad_feature_tensors
+from video_classifier import (
+    AlignmentVideoClassifier,
+    PhonemeGraphVideoClassifier,
+    pad_feature_tensors,
+)
 
 
 def set_seed(seed):
@@ -194,6 +198,27 @@ def get_feature_dim(records):
         return int(data["features"].shape[1])
 
 
+def build_classifier(args, input_dim):
+    if args.classifier_type == "alignment":
+        return AlignmentVideoClassifier(
+            input_dim=input_dim,
+            hidden_dim=args.hidden_dim,
+            dropout=args.dropout,
+        )
+    if args.classifier_type == "phoneme_graph":
+        return PhonemeGraphVideoClassifier(
+            input_dim=input_dim,
+            hidden_dim=args.hidden_dim,
+            segment_frames=args.segment_frames,
+            gat_window=args.gat_window,
+            gat_heads=args.gat_heads,
+            gat_layers=args.gat_layers,
+            lstm_hidden_dim=args.lstm_hidden_dim,
+            dropout=args.dropout,
+        )
+    raise ValueError(f"unsupported classifier_type: {args.classifier_type}")
+
+
 def save_checkpoint(path, model, args, epoch, train_metrics, val_metrics):
     output_dir = osp.dirname(path)
     if output_dir:
@@ -202,6 +227,7 @@ def save_checkpoint(path, model, args, epoch, train_metrics, val_metrics):
         {
             "model_state_dict": model.state_dict(),
             "model_config": model.get_config(),
+            "model_type": args.classifier_type,
             "epoch": epoch,
             "train_metrics": train_metrics,
             "val_metrics": val_metrics,
@@ -214,6 +240,10 @@ def save_checkpoint(path, model, args, epoch, train_metrics, val_metrics):
 
 def main(args):
     set_seed(args.seed)
+    default_classifier_out = 'checkpoints/alignment_video_classifier.pt'
+    if args.classifier_type == "phoneme_graph" and args.classifier_out == default_classifier_out:
+        args.classifier_out = 'checkpoints/phoneme_graph_video_classifier.pt'
+        print(f"Using phoneme graph classifier output: {args.classifier_out}")
     os.makedirs(args.feature_cache_dir, exist_ok=True)
 
     train_samples = evaluate.read_video_list(args.train_file_list)
@@ -255,11 +285,7 @@ def main(args):
         raise ValueError("no validation samples were cached successfully")
 
     input_dim = get_feature_dim(train_records)
-    model = AlignmentVideoClassifier(
-        input_dim=input_dim,
-        hidden_dim=args.hidden_dim,
-        dropout=args.dropout,
-    ).to(evaluate.device)
+    model = build_classifier(args, input_dim).to(evaluate.device)
 
     train_dataset = CachedAlignmentDataset(train_records)
     val_dataset = CachedAlignmentDataset(val_records)
@@ -332,8 +358,14 @@ if __name__ == "__main__":
     parser.add_argument('--classifier_out', type=str, default='checkpoints/alignment_video_classifier.pt', help='output classifier checkpoint')
     parser.add_argument('--max_length', type=int, default=50, help='maximum video length consumed by model')
     parser.add_argument('--vshift', type=int, default=15, help='maximum offset frames for cosine window')
+    parser.add_argument('--classifier_type', type=str, default='alignment', choices=['alignment', 'phoneme_graph'], help='classifier architecture')
     parser.add_argument('--hidden_dim', type=int, default=128, help='classifier hidden dimension')
     parser.add_argument('--dropout', type=float, default=0.2, help='classifier dropout')
+    parser.add_argument('--segment_frames', type=int, default=4, help='frames per pseudo-phoneme segment')
+    parser.add_argument('--gat_window', type=int, default=2, help='local graph attention window over pseudo-phonemes')
+    parser.add_argument('--gat_heads', type=int, default=4, help='graph attention heads')
+    parser.add_argument('--gat_layers', type=int, default=2, help='number of graph attention layers')
+    parser.add_argument('--lstm_hidden_dim', type=int, default=128, help='BiLSTM hidden dimension for phoneme graph classifier')
     parser.add_argument('--epochs', type=int, default=20, help='training epochs')
     parser.add_argument('--batch_size', type=int, default=8, help='training batch size')
     parser.add_argument('--lr', type=float, default=1e-4, help='learning rate')

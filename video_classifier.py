@@ -1,6 +1,7 @@
 import numpy as np
 import torch
 from torch import nn
+from torch.nn.utils.rnn import pack_padded_sequence, pad_packed_sequence
 
 
 def build_alignment_features(similarity_matrix):
@@ -96,6 +97,108 @@ def pad_feature_tensors(feature_tensors):
     return padded, valid_mask, lengths
 
 
+def pool_frames_to_segments(features, valid_mask=None, segment_frames=4):
+    """Average-pool frame features into pseudo-phoneme segments.
+
+    Args:
+        features: Tensor with shape [B, T, F].
+        valid_mask: Optional bool tensor with shape [B, T].
+        segment_frames: Number of consecutive frames per pseudo-phoneme unit.
+
+    Returns:
+        segment_features: [B, K, F]
+        segment_mask: [B, K], True for non-empty segments.
+    """
+    if features.ndim != 3:
+        raise ValueError(f"features must have shape [B, T, F], got {features.shape}")
+    if segment_frames <= 0:
+        raise ValueError("segment_frames must be positive")
+
+    batch_size, frame_count, feature_dim = features.shape
+    if valid_mask is None:
+        valid_mask = torch.ones(
+            batch_size, frame_count, dtype=torch.bool, device=features.device
+        )
+    else:
+        valid_mask = valid_mask.to(device=features.device, dtype=torch.bool)
+
+    segment_count = (frame_count + segment_frames - 1) // segment_frames
+    padded_frame_count = segment_count * segment_frames
+    pad_count = padded_frame_count - frame_count
+    if pad_count > 0:
+        feature_pad = features.new_zeros(batch_size, pad_count, feature_dim)
+        mask_pad = torch.zeros(batch_size, pad_count, dtype=torch.bool, device=features.device)
+        features = torch.cat([features, feature_pad], dim=1)
+        valid_mask = torch.cat([valid_mask, mask_pad], dim=1)
+
+    features = features.view(batch_size, segment_count, segment_frames, feature_dim)
+    valid_mask = valid_mask.view(batch_size, segment_count, segment_frames)
+    mask_float = valid_mask.unsqueeze(-1).to(dtype=features.dtype)
+    counts = mask_float.sum(dim=2).clamp_min(1.0)
+    segment_features = (features * mask_float).sum(dim=2) / counts
+    segment_mask = valid_mask.any(dim=2)
+    segment_features = segment_features * segment_mask.unsqueeze(-1).to(segment_features.dtype)
+    return segment_features, segment_mask
+
+
+class LocalGraphAttentionLayer(nn.Module):
+    """Local-window graph attention over pseudo-phoneme nodes."""
+
+    def __init__(self, hidden_dim, num_heads=4, window_size=2, dropout=0.2):
+        super().__init__()
+        if hidden_dim % num_heads != 0:
+            raise ValueError("hidden_dim must be divisible by num_heads")
+        self.hidden_dim = int(hidden_dim)
+        self.num_heads = int(num_heads)
+        self.window_size = int(window_size)
+        self.dropout = float(dropout)
+
+        self.attention = nn.MultiheadAttention(
+            self.hidden_dim,
+            self.num_heads,
+            dropout=self.dropout,
+            batch_first=True,
+        )
+        self.dropout_layer = nn.Dropout(self.dropout)
+        self.norm_attention = nn.LayerNorm(self.hidden_dim)
+        self.feed_forward = nn.Sequential(
+            nn.Linear(self.hidden_dim, self.hidden_dim * 4),
+            nn.GELU(),
+            nn.Dropout(self.dropout),
+            nn.Linear(self.hidden_dim * 4, self.hidden_dim),
+        )
+        self.norm_feed_forward = nn.LayerNorm(self.hidden_dim)
+
+    def _local_attention_mask(self, length, device):
+        positions = torch.arange(length, device=device)
+        distance = (positions[:, None] - positions[None, :]).abs()
+        return distance > self.window_size
+
+    def forward(self, features, valid_mask=None):
+        if valid_mask is None:
+            valid_mask = torch.ones(
+                features.shape[:2], dtype=torch.bool, device=features.device
+            )
+        else:
+            valid_mask = valid_mask.to(device=features.device, dtype=torch.bool)
+
+        attention_mask = self._local_attention_mask(features.shape[1], features.device)
+        key_padding_mask = ~valid_mask
+        attended, _ = self.attention(
+            features,
+            features,
+            features,
+            attn_mask=attention_mask,
+            key_padding_mask=key_padding_mask,
+            need_weights=False,
+        )
+        features = self.norm_attention(features + self.dropout_layer(attended))
+        updated = self.feed_forward(features)
+        features = self.norm_feed_forward(features + self.dropout_layer(updated))
+        features = features * valid_mask.unsqueeze(-1).to(dtype=features.dtype)
+        return features
+
+
 class AlignmentVideoClassifier(nn.Module):
     """Lightweight video-level classifier over audio-visual alignment features."""
 
@@ -172,10 +275,133 @@ class AlignmentVideoClassifier(nn.Module):
         return logits
 
 
+class PhonemeGraphVideoClassifier(nn.Module):
+    """Pseudo-phoneme graph attention classifier for video-level detection."""
+
+    def __init__(
+        self,
+        input_dim,
+        hidden_dim=128,
+        segment_frames=4,
+        gat_window=2,
+        gat_heads=4,
+        gat_layers=2,
+        lstm_hidden_dim=128,
+        dropout=0.2,
+    ):
+        super().__init__()
+        self.input_dim = int(input_dim)
+        self.hidden_dim = int(hidden_dim)
+        self.segment_frames = int(segment_frames)
+        self.gat_window = int(gat_window)
+        self.gat_heads = int(gat_heads)
+        self.gat_layers = int(gat_layers)
+        self.lstm_hidden_dim = int(lstm_hidden_dim)
+        self.dropout = float(dropout)
+
+        self.input_norm = nn.LayerNorm(self.input_dim)
+        self.input_projection = nn.Sequential(
+            nn.Linear(self.input_dim, self.hidden_dim),
+            nn.GELU(),
+            nn.Dropout(self.dropout),
+        )
+        self.graph_layers = nn.ModuleList(
+            [
+                LocalGraphAttentionLayer(
+                    hidden_dim=self.hidden_dim,
+                    num_heads=self.gat_heads,
+                    window_size=self.gat_window,
+                    dropout=self.dropout,
+                )
+                for _ in range(self.gat_layers)
+            ]
+        )
+        self.temporal_encoder = nn.LSTM(
+            input_size=self.hidden_dim,
+            hidden_size=self.lstm_hidden_dim,
+            num_layers=1,
+            batch_first=True,
+            bidirectional=True,
+        )
+        temporal_dim = self.lstm_hidden_dim * 2
+        attention_hidden_dim = max(temporal_dim // 2, 1)
+        self.attention = nn.Sequential(
+            nn.Linear(temporal_dim, attention_hidden_dim),
+            nn.Tanh(),
+            nn.Linear(attention_hidden_dim, 1),
+        )
+        self.classifier = nn.Sequential(
+            nn.LayerNorm(temporal_dim * 3),
+            nn.Linear(temporal_dim * 3, self.hidden_dim),
+            nn.GELU(),
+            nn.Dropout(self.dropout),
+            nn.Linear(self.hidden_dim, 1),
+        )
+
+    def get_config(self):
+        return {
+            "input_dim": self.input_dim,
+            "hidden_dim": self.hidden_dim,
+            "segment_frames": self.segment_frames,
+            "gat_window": self.gat_window,
+            "gat_heads": self.gat_heads,
+            "gat_layers": self.gat_layers,
+            "lstm_hidden_dim": self.lstm_hidden_dim,
+            "dropout": self.dropout,
+        }
+
+    def _masked_pool(self, features, valid_mask):
+        mask = valid_mask.unsqueeze(-1)
+        mask_float = mask.to(dtype=features.dtype)
+        lengths = mask_float.sum(dim=1).clamp_min(1.0)
+        mean_pool = (features * mask_float).sum(dim=1) / lengths
+
+        min_value = torch.finfo(features.dtype).min
+        masked_features = features.masked_fill(~mask, min_value)
+        max_pool = masked_features.max(dim=1).values
+
+        attention_logits = self.attention(features).squeeze(-1)
+        attention_logits = attention_logits.masked_fill(~valid_mask, min_value)
+        attention_weights = torch.softmax(attention_logits, dim=1)
+        attention_pool = (features * attention_weights.unsqueeze(-1)).sum(dim=1)
+        return torch.cat([mean_pool, max_pool, attention_pool], dim=-1)
+
+    def forward(self, features, valid_mask=None):
+        if features.ndim != 3:
+            raise ValueError(f"features must have shape [B, T, F], got {features.shape}")
+        if features.shape[-1] != self.input_dim:
+            raise ValueError(
+                f"expected feature dim {self.input_dim}, got {features.shape[-1]}"
+            )
+
+        segments, segment_mask = pool_frames_to_segments(
+            features, valid_mask=valid_mask, segment_frames=self.segment_frames
+        )
+        encoded = self.input_projection(self.input_norm(segments))
+        encoded = encoded * segment_mask.unsqueeze(-1).to(dtype=encoded.dtype)
+        for graph_layer in self.graph_layers:
+            encoded = graph_layer(encoded, segment_mask)
+
+        lengths = segment_mask.sum(dim=1).clamp_min(1).detach().cpu()
+        packed = pack_padded_sequence(
+            encoded, lengths, batch_first=True, enforce_sorted=False
+        )
+        packed_output, _ = self.temporal_encoder(packed)
+        encoded, _ = pad_packed_sequence(
+            packed_output, batch_first=True, total_length=segment_mask.shape[1]
+        )
+        encoded = encoded * segment_mask.unsqueeze(-1).to(dtype=encoded.dtype)
+
+        pooled = self._masked_pool(encoded, segment_mask)
+        logits = self.classifier(pooled).squeeze(-1)
+        return logits
+
+
 def load_alignment_classifier(checkpoint_path, device="cpu"):
     checkpoint = torch.load(checkpoint_path, map_location=device)
     state_dict = checkpoint.get("model_state_dict", checkpoint)
     config = checkpoint.get("model_config")
+    model_type = checkpoint.get("model_type", "alignment")
     if config is None:
         input_weight = state_dict.get("input_norm.weight")
         conv_weight = state_dict.get("temporal_encoder.0.weight")
@@ -188,8 +414,14 @@ def load_alignment_classifier(checkpoint_path, device="cpu"):
             "hidden_dim": int(conv_weight.shape[0]),
             "dropout": 0.2,
         }
+        model_type = "alignment"
 
-    model = AlignmentVideoClassifier(**config)
+    if model_type == "phoneme_graph":
+        model = PhonemeGraphVideoClassifier(**config)
+    elif model_type == "alignment":
+        model = AlignmentVideoClassifier(**config)
+    else:
+        raise ValueError(f"unsupported classifier model_type: {model_type}")
     model.load_state_dict(state_dict)
     model.to(device)
     model.eval()

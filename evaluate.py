@@ -261,6 +261,7 @@ def evaluate_auc(args):
     classifier=None
     if args.classifier_checkpoint:
         classifier, classifier_checkpoint = load_alignment_classifier(args.classifier_checkpoint, device=device)
+        classifier_type = classifier_checkpoint.get("model_type", "alignment")
         checkpoint_vshift = classifier_checkpoint.get("vshift")
         if checkpoint_vshift is not None and int(checkpoint_vshift) != vshift:
             print(
@@ -269,6 +270,7 @@ def evaluate_auc(args):
             )
             vshift = int(checkpoint_vshift)
         print(f"Classifier checkpoint: {args.classifier_checkpoint}")
+        print(f"Classifier type: {classifier_type}")
 
     outputs=[]
     labels=[]
