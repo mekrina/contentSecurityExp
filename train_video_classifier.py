@@ -12,6 +12,7 @@ from torch.utils.data import DataLoader, Dataset
 from tqdm import tqdm
 
 import evaluate
+from phoneme_utils import get_audio_duration, load_phoneme_boundaries_for_sample
 from video_classifier import (
     AlignmentVideoClassifier,
     PhonemeGraphVideoClassifier,
@@ -44,12 +45,30 @@ def get_cache_path(cache_dir, relative_path, max_length, vshift):
 
 
 def ensure_alignment_cache(
-    sample, video_root, mouth_dir, cache_dir, max_length, vshift, overwrite_cache=False
+    sample,
+    video_root,
+    mouth_dir,
+    cache_dir,
+    max_length,
+    vshift,
+    phoneme_dir=None,
+    overwrite_cache=False,
 ):
     relative_path, label = sample
     cache_path = get_cache_path(cache_dir, relative_path, max_length, vshift)
     if osp.exists(cache_path) and not overwrite_cache:
-        return cache_path
+        if phoneme_dir:
+            try:
+                with np.load(cache_path, allow_pickle=False) as data:
+                    if (
+                        "phoneme_boundaries" in data
+                        and len(data["phoneme_boundaries"]) > 0
+                    ):
+                        return cache_path
+            except Exception:
+                pass
+        else:
+            return cache_path
 
     _, mouth_roi_path, wav_path = get_media_paths(video_root, mouth_dir, relative_path)
     if not (osp.exists(mouth_roi_path) and osp.exists(wav_path)):
@@ -61,18 +80,39 @@ def ensure_alignment_cache(
     if features.shape[0] == 0:
         return None
 
+    phoneme_boundaries = None
+    if phoneme_dir:
+        duration = min(get_audio_duration(wav_path), float(max_length))
+        phoneme_boundaries = load_phoneme_boundaries_for_sample(
+            phoneme_dir,
+            relative_path,
+            feature_count=features.shape[0],
+            duration=duration,
+        )
+        if phoneme_boundaries is None:
+            return None
+
     os.makedirs(cache_dir, exist_ok=True)
-    np.savez_compressed(
-        cache_path,
-        features=features.astype(np.float32, copy=False),
-        label=np.asarray(label, dtype=np.int64),
-        relative_path=np.asarray(relative_path),
-    )
+    payload = {
+        "features": features.astype(np.float32, copy=False),
+        "label": np.asarray(label, dtype=np.int64),
+        "relative_path": np.asarray(relative_path),
+    }
+    if phoneme_boundaries is not None:
+        payload["phoneme_boundaries"] = phoneme_boundaries.astype(np.int64, copy=False)
+    np.savez_compressed(cache_path, **payload)
     return cache_path
 
 
 def build_cached_records(
-    samples, video_root, mouth_dir, cache_dir, max_length, vshift, overwrite_cache=False
+    samples,
+    video_root,
+    mouth_dir,
+    cache_dir,
+    max_length,
+    vshift,
+    phoneme_dir=None,
+    overwrite_cache=False,
 ):
     records = []
     missing = 0
@@ -84,6 +124,7 @@ def build_cached_records(
             cache_dir=cache_dir,
             max_length=max_length,
             vshift=vshift,
+            phoneme_dir=phoneme_dir,
             overwrite_cache=overwrite_cache,
         )
         if cache_path is None:
@@ -93,7 +134,9 @@ def build_cached_records(
         records.append((cache_path, int(label), relative_path))
 
     if missing > 0:
-        print(f"Skipped {missing} samples because mouth ROI or wav cache was missing.")
+        print(
+            f"Skipped {missing} samples because mouth ROI, wav, or phoneme alignment was missing."
+        )
     return records
 
 
@@ -110,16 +153,30 @@ class CachedAlignmentDataset(Dataset):
         cache_path, label, relative_path = self.records[index]
         with np.load(cache_path, allow_pickle=False) as data:
             features = data["features"].astype(np.float32, copy=False)
+            if "phoneme_boundaries" in data:
+                phoneme_boundaries = data["phoneme_boundaries"].astype(
+                    np.int64, copy=False
+                )
+            else:
+                phoneme_boundaries = np.zeros((0, 2), dtype=np.int64)
         features = torch.from_numpy(features).float()
+        phoneme_boundaries = torch.from_numpy(phoneme_boundaries).long()
         label = torch.tensor(float(label), dtype=torch.float32)
-        return features, label, relative_path
+        return features, phoneme_boundaries, label, relative_path
 
 
 def collate_alignment_batch(batch):
-    features, labels, relative_paths = zip(*batch)
+    features, phoneme_boundaries, labels, relative_paths = zip(*batch)
     padded_features, valid_mask, lengths = pad_feature_tensors(list(features))
     labels = torch.stack(labels)
-    return padded_features, valid_mask, labels, lengths, relative_paths
+    return (
+        padded_features,
+        valid_mask,
+        list(phoneme_boundaries),
+        labels,
+        lengths,
+        relative_paths,
+    )
 
 
 def compute_binary_metrics(labels, scores):
@@ -153,15 +210,19 @@ def run_epoch(model, data_loader, criterion, optimizer=None, train_device=None):
     all_labels = []
     all_scores = []
 
-    for features, valid_mask, labels, _, _ in data_loader:
+    for features, valid_mask, phoneme_boundaries, labels, _, _ in data_loader:
         features = features.to(train_device)
         valid_mask = valid_mask.to(train_device)
+        phoneme_boundaries = [x.to(train_device) for x in phoneme_boundaries]
+        segment_boundaries = None
+        if any(x.numel() > 0 for x in phoneme_boundaries):
+            segment_boundaries = phoneme_boundaries
         labels = labels.to(train_device)
 
         if is_train:
             optimizer.zero_grad(set_to_none=True)
 
-        logits = model(features, valid_mask)
+        logits = model(features, valid_mask, segment_boundaries=segment_boundaries)
         loss = criterion(logits, labels)
 
         if is_train:
@@ -233,6 +294,10 @@ def save_checkpoint(path, model, args, epoch, train_metrics, val_metrics):
             "val_metrics": val_metrics,
             "max_length": args.max_length,
             "vshift": args.vshift,
+            "phoneme_dir": args.phoneme_dir,
+            "uses_phoneme_boundaries": bool(
+                args.phoneme_dir and args.classifier_type == "phoneme_graph"
+            ),
         },
         path,
     )
@@ -264,6 +329,7 @@ def main(args):
         cache_dir=args.feature_cache_dir,
         max_length=args.max_length,
         vshift=args.vshift,
+        phoneme_dir=args.phoneme_dir if args.classifier_type == "phoneme_graph" else None,
         overwrite_cache=args.overwrite_cache,
     )
     if val_samples is None:
@@ -276,6 +342,9 @@ def main(args):
             cache_dir=args.feature_cache_dir,
             max_length=args.max_length,
             vshift=args.vshift,
+            phoneme_dir=(
+                args.phoneme_dir if args.classifier_type == "phoneme_graph" else None
+            ),
             overwrite_cache=args.overwrite_cache,
         )
 
@@ -358,6 +427,12 @@ if __name__ == "__main__":
     parser.add_argument('--classifier_out', type=str, default='checkpoints/alignment_video_classifier.pt', help='output classifier checkpoint')
     parser.add_argument('--max_length', type=int, default=50, help='maximum video length consumed by model')
     parser.add_argument('--vshift', type=int, default=15, help='maximum offset frames for cosine window')
+    parser.add_argument(
+        '--phoneme_dir',
+        type=str,
+        default=None,
+        help='phoneme alignment JSON root; enables CoSyP phoneme-boundary pooling for phoneme_graph',
+    )
     parser.add_argument('--classifier_type', type=str, default='alignment', choices=['alignment', 'phoneme_graph'], help='classifier architecture')
     parser.add_argument('--hidden_dim', type=int, default=128, help='classifier hidden dimension')
     parser.add_argument('--dropout', type=float, default=0.2, help='classifier dropout')

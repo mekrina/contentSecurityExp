@@ -141,6 +141,101 @@ def pool_frames_to_segments(features, valid_mask=None, segment_frames=4):
     return segment_features, segment_mask
 
 
+def pool_frames_by_boundaries(
+    features, valid_mask=None, segment_boundaries=None, fallback_segment_frames=4
+):
+    """Average-pool frame features by externally supplied phoneme boundaries.
+
+    Args:
+        features: [B, T, F]
+        valid_mask: optional [B, T]
+        segment_boundaries: list of tensors/arrays, each with shape [K, 2],
+            storing [start_index, end_index) feature boundaries.
+
+    Returns:
+        segment_features: [B, max_K, F]
+        segment_mask: [B, max_K]
+    """
+    if features.ndim != 3:
+        raise ValueError(f"features must have shape [B, T, F], got {features.shape}")
+    if segment_boundaries is None:
+        raise ValueError("segment_boundaries must be provided")
+    if fallback_segment_frames <= 0:
+        raise ValueError("fallback_segment_frames must be positive")
+
+    batch_size, frame_count, feature_dim = features.shape
+    if len(segment_boundaries) != batch_size:
+        raise ValueError(
+            f"expected {batch_size} boundary tensors, got {len(segment_boundaries)}"
+        )
+    if valid_mask is None:
+        valid_mask = torch.ones(
+            batch_size, frame_count, dtype=torch.bool, device=features.device
+        )
+    else:
+        valid_mask = valid_mask.to(device=features.device, dtype=torch.bool)
+
+    cleaned_boundaries = []
+    max_segments = 0
+    for batch_index, boundaries in enumerate(segment_boundaries):
+        if boundaries is None:
+            boundaries = torch.empty(0, 2, dtype=torch.long, device=features.device)
+        elif not torch.is_tensor(boundaries):
+            boundaries = torch.as_tensor(
+                boundaries, dtype=torch.long, device=features.device
+            )
+        else:
+            boundaries = boundaries.to(device=features.device, dtype=torch.long)
+        if boundaries.numel() == 0:
+            boundaries = boundaries.reshape(0, 2)
+        if boundaries.ndim != 2 or boundaries.shape[-1] != 2:
+            raise ValueError(f"boundaries must have shape [K, 2], got {boundaries.shape}")
+        starts = boundaries[:, 0].clamp(0, max(frame_count - 1, 0))
+        ends = boundaries[:, 1].clamp(1, frame_count)
+        keep = ends > starts
+        boundaries = (
+            torch.stack([starts[keep], ends[keep]], dim=-1)
+            if keep.any()
+            else boundaries.new_empty(0, 2)
+        )
+        if boundaries.shape[0] == 0:
+            valid_length = int(valid_mask[batch_index].sum().item())
+            if valid_length > 0:
+                starts = torch.arange(
+                    0,
+                    valid_length,
+                    fallback_segment_frames,
+                    dtype=torch.long,
+                    device=features.device,
+                )
+                ends = (starts + fallback_segment_frames).clamp(max=valid_length)
+                boundaries = torch.stack([starts, ends], dim=-1)
+        cleaned_boundaries.append(boundaries)
+        max_segments = max(max_segments, int(boundaries.shape[0]))
+
+    if max_segments == 0:
+        return pool_frames_to_segments(
+            features, valid_mask=valid_mask, segment_frames=fallback_segment_frames
+        )
+
+    segment_features = features.new_zeros(batch_size, max_segments, feature_dim)
+    segment_mask = torch.zeros(
+        batch_size, max_segments, dtype=torch.bool, device=features.device
+    )
+    for batch_index, boundaries in enumerate(cleaned_boundaries):
+        for segment_index, (start, end) in enumerate(boundaries.tolist()):
+            frame_slice = features[batch_index, start:end]
+            mask_slice = valid_mask[batch_index, start:end]
+            if frame_slice.numel() == 0 or not mask_slice.any():
+                continue
+            weights = mask_slice.to(dtype=features.dtype).unsqueeze(-1)
+            segment_features[batch_index, segment_index] = (frame_slice * weights).sum(
+                dim=0
+            ) / weights.sum().clamp_min(1.0)
+            segment_mask[batch_index, segment_index] = True
+    return segment_features, segment_mask
+
+
 class LocalGraphAttentionLayer(nn.Module):
     """Local-window graph attention over pseudo-phoneme nodes."""
 
@@ -182,14 +277,19 @@ class LocalGraphAttentionLayer(nn.Module):
         else:
             valid_mask = valid_mask.to(device=features.device, dtype=torch.bool)
 
-        attention_mask = self._local_attention_mask(features.shape[1], features.device)
-        key_padding_mask = ~valid_mask
+        batch_size, length = features.shape[:2]
+        local_mask = self._local_attention_mask(length, features.device)
+        attention_mask = local_mask.unsqueeze(0).expand(batch_size, -1, -1)
+        attention_mask = attention_mask | ~valid_mask.unsqueeze(1)
+        attention_mask = torch.where(
+            valid_mask.unsqueeze(-1), attention_mask, torch.zeros_like(attention_mask)
+        )
+        attention_mask = attention_mask.repeat_interleave(self.num_heads, dim=0)
         attended, _ = self.attention(
             features,
             features,
             features,
             attn_mask=attention_mask,
-            key_padding_mask=key_padding_mask,
             need_weights=False,
         )
         features = self.norm_attention(features + self.dropout_layer(attended))
@@ -238,7 +338,7 @@ class AlignmentVideoClassifier(nn.Module):
             "dropout": self.dropout,
         }
 
-    def forward(self, features, valid_mask=None):
+    def forward(self, features, valid_mask=None, segment_boundaries=None):
         if features.ndim != 3:
             raise ValueError(f"features must have shape [B, T, F], got {features.shape}")
         if features.shape[-1] != self.input_dim:
@@ -366,7 +466,7 @@ class PhonemeGraphVideoClassifier(nn.Module):
         attention_pool = (features * attention_weights.unsqueeze(-1)).sum(dim=1)
         return torch.cat([mean_pool, max_pool, attention_pool], dim=-1)
 
-    def forward(self, features, valid_mask=None):
+    def forward(self, features, valid_mask=None, segment_boundaries=None):
         if features.ndim != 3:
             raise ValueError(f"features must have shape [B, T, F], got {features.shape}")
         if features.shape[-1] != self.input_dim:
@@ -374,9 +474,17 @@ class PhonemeGraphVideoClassifier(nn.Module):
                 f"expected feature dim {self.input_dim}, got {features.shape[-1]}"
             )
 
-        segments, segment_mask = pool_frames_to_segments(
-            features, valid_mask=valid_mask, segment_frames=self.segment_frames
-        )
+        if segment_boundaries is None:
+            segments, segment_mask = pool_frames_to_segments(
+                features, valid_mask=valid_mask, segment_frames=self.segment_frames
+            )
+        else:
+            segments, segment_mask = pool_frames_by_boundaries(
+                features,
+                valid_mask=valid_mask,
+                segment_boundaries=segment_boundaries,
+                fallback_segment_frames=self.segment_frames,
+            )
         encoded = self.input_projection(self.input_norm(segments))
         encoded = encoded * segment_mask.unsqueeze(-1).to(dtype=encoded.dtype)
         for graph_layer in self.graph_layers:

@@ -56,6 +56,7 @@ import torch.nn.functional as F
 from sklearn import metrics
 from python_speech_features import logfbank
 import argparse
+from phoneme_utils import get_audio_duration, load_phoneme_boundaries_for_sample
 from video_classifier import build_alignment_features, load_alignment_classifier
 
 
@@ -173,15 +174,22 @@ def extract_alignment_features(mouth_roi_path, wav_path, max_length=50, vshift=1
     return build_alignment_features(similarity_matrix)
 
 
-def score_alignment_classifier(alignment_features, classifier, classifier_device=None):
+def score_alignment_classifier(
+    alignment_features, classifier, classifier_device=None, phoneme_boundaries=None
+):
     if classifier_device is None:
         classifier_device = device
     features = torch.from_numpy(alignment_features).float().unsqueeze(0).to(classifier_device)
     valid_mask = torch.ones(
         features.shape[:2], dtype=torch.bool, device=classifier_device
     )
+    segment_boundaries = None
+    if phoneme_boundaries is not None:
+        segment_boundaries = [
+            torch.as_tensor(phoneme_boundaries, dtype=torch.long, device=classifier_device)
+        ]
     with torch.no_grad():
-        logit = classifier(features, valid_mask)
+        logit = classifier(features, valid_mask, segment_boundaries=segment_boundaries)
         real_prob = torch.sigmoid(logit).item()
     return float(real_prob)
 
@@ -194,12 +202,22 @@ def evaluate_audio_visual_feature(mouth_roi_path,wav_path,max_length=50,vshift=1
 
 
 def evaluate_audio_visual_classifier(
-    mouth_roi_path, wav_path, classifier, max_length=50, vshift=15
+    mouth_roi_path,
+    wav_path,
+    classifier,
+    max_length=50,
+    vshift=15,
+    phoneme_boundaries=None,
 ):
     alignment_features = extract_alignment_features(
         mouth_roi_path, wav_path, max_length=max_length, vshift=vshift
     )
-    return score_alignment_classifier(alignment_features, classifier, classifier_device=device)
+    return score_alignment_classifier(
+        alignment_features,
+        classifier,
+        classifier_device=device,
+        phoneme_boundaries=phoneme_boundaries,
+    )
 
 
 def read_video_list(file_list):
@@ -259,9 +277,13 @@ def evaluate_auc(args):
 
     video_list=read_video_list(file_list)
     classifier=None
+    classifier_type=None
+    phoneme_dir=args.phoneme_dir
     if args.classifier_checkpoint:
         classifier, classifier_checkpoint = load_alignment_classifier(args.classifier_checkpoint, device=device)
         classifier_type = classifier_checkpoint.get("model_type", "alignment")
+        if phoneme_dir is None:
+            phoneme_dir = classifier_checkpoint.get("phoneme_dir")
         checkpoint_vshift = classifier_checkpoint.get("vshift")
         if checkpoint_vshift is not None and int(checkpoint_vshift) != vshift:
             print(
@@ -271,6 +293,8 @@ def evaluate_auc(args):
             vshift = int(checkpoint_vshift)
         print(f"Classifier checkpoint: {args.classifier_checkpoint}")
         print(f"Classifier type: {classifier_type}")
+        if classifier_type == "phoneme_graph" and phoneme_dir:
+            print(f"Phoneme alignment dir: {phoneme_dir}")
 
     outputs=[]
     labels=[]
@@ -284,6 +308,29 @@ def evaluate_auc(args):
         if classifier is None:
             sim=evaluate_audio_visual_feature(mouth_roi_path,wav_path,max_length,vshift=vshift)
         else:
+            phoneme_boundaries = None
+            if classifier_type == "phoneme_graph" and phoneme_dir:
+                alignment_features = extract_alignment_features(
+                    mouth_roi_path, wav_path, max_length=max_length, vshift=vshift
+                )
+                duration = min(get_audio_duration(wav_path), float(max_length))
+                phoneme_boundaries = load_phoneme_boundaries_for_sample(
+                    phoneme_dir,
+                    video_rel_path,
+                    feature_count=alignment_features.shape[0],
+                    duration=duration,
+                )
+                if phoneme_boundaries is None:
+                    continue
+                sim=score_alignment_classifier(
+                    alignment_features,
+                    classifier,
+                    classifier_device=device,
+                    phoneme_boundaries=phoneme_boundaries,
+                )
+                outputs.append(sim)
+                labels.append(int(video_label))
+                continue
             sim=evaluate_audio_visual_classifier(
                 mouth_roi_path,wav_path,classifier,max_length=max_length,vshift=vshift
             )
@@ -305,6 +352,8 @@ if __name__=='__main__':
     parser.add_argument('--vshift',type=int, default=15, help='maximum offset frames for cosine window')
     parser.add_argument('--classifier_checkpoint',type=str,default=None,
                         help='optional video-level classifier checkpoint')
+    parser.add_argument('--phoneme_dir',type=str,default=None,
+                        help='phoneme alignment JSON root for phoneme_graph classifier')
     parser.add_argument('--ffmpeg', type=str, default='/usr/bin/ffmpeg',
                         help='ffmpeg path')
     args = parser.parse_args()
