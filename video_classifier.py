@@ -4,17 +4,7 @@ from torch import nn
 from torch.nn.utils.rnn import pack_padded_sequence, pad_packed_sequence
 
 
-def build_alignment_features(similarity_matrix):
-    """Build per-frame audio-visual consistency features from cosine similarities.
-
-    Args:
-        similarity_matrix: Array with shape [T, 2 * vshift + 1]. Each row stores
-            cosine similarities between one visual frame and neighboring audio
-            frames under different offsets.
-
-    Returns:
-        np.ndarray with shape [T, W + 5], where W is the offset-window size.
-    """
+def _build_similarity_features(similarity_matrix):
     similarities = np.asarray(similarity_matrix, dtype=np.float32)
     if similarities.ndim != 2:
         raise ValueError(
@@ -47,6 +37,45 @@ def build_alignment_features(similarity_matrix):
         ],
         axis=1,
     )
+    return features.astype(np.float32, copy=False)
+
+
+def build_alignment_features(visual_features, audio_features, similarity_matrix):
+    """Build per-frame alignment features by concatenating visual/audio and similarity features.
+
+    Args:
+        visual_features: Array with shape [T, D_v].
+        audio_features: Array with shape [T, D_a].
+        similarity_matrix: Array with shape [T, 2*vshift+1].
+
+    Returns:
+        np.ndarray with shape [T, D_v + D_a + 2*vshift + 6].
+    """
+    visual_features = np.asarray(visual_features, dtype=np.float32)
+    audio_features = np.asarray(audio_features, dtype=np.float32)
+    if visual_features.ndim != 2:
+        raise ValueError(
+            f"visual_features must have shape [T, D_v], got {visual_features.shape}"
+        )
+    if audio_features.ndim != 2:
+        raise ValueError(
+            f"audio_features must have shape [T, D_a], got {audio_features.shape}"
+        )
+    if visual_features.shape[0] != audio_features.shape[0]:
+        raise ValueError(
+            "visual_features and audio_features must have the same length "
+            f"for frame-wise concatenation, got {visual_features.shape[0]} and {audio_features.shape[0]}"
+        )
+
+    frame_features = np.concatenate([visual_features, audio_features], axis=1)
+    similarity_features = _build_similarity_features(similarity_matrix)
+    if similarity_features.shape[0] != frame_features.shape[0]:
+        raise ValueError(
+            "similarity_matrix must have the same number of frames as visual/audio features"
+            f" got {similarity_features.shape[0]} and {frame_features.shape[0]}"
+        )
+
+    features = np.concatenate([frame_features, similarity_features], axis=1)
     return features.astype(np.float32, copy=False)
 
 
@@ -524,7 +553,7 @@ def load_alignment_classifier(checkpoint_path, device="cpu"):
         }
         model_type = "alignment"
 
-    if model_type == "phoneme_graph":
+    if model_type in ("phoneme_graph", "phoneme_graph_no_gat"):
         model = PhonemeGraphVideoClassifier(**config)
     elif model_type == "alignment":
         model = AlignmentVideoClassifier(**config)
