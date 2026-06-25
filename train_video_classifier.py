@@ -266,14 +266,15 @@ def build_classifier(args, input_dim):
             hidden_dim=args.hidden_dim,
             dropout=args.dropout,
         )
-    if args.classifier_type == "phoneme_graph":
+    if args.classifier_type in ("phoneme_graph", "phoneme_graph_no_gat"):
+        gat_layers = 0 if args.classifier_type == "phoneme_graph_no_gat" else args.gat_layers
         return PhonemeGraphVideoClassifier(
             input_dim=input_dim,
             hidden_dim=args.hidden_dim,
             segment_frames=args.segment_frames,
             gat_window=args.gat_window,
             gat_heads=args.gat_heads,
-            gat_layers=args.gat_layers,
+            gat_layers=gat_layers,
             lstm_hidden_dim=args.lstm_hidden_dim,
             dropout=args.dropout,
         )
@@ -433,7 +434,13 @@ if __name__ == "__main__":
         default=None,
         help='phoneme alignment JSON root; enables CoSyP phoneme-boundary pooling for phoneme_graph',
     )
-    parser.add_argument('--classifier_type', type=str, default='alignment', choices=['alignment', 'phoneme_graph'], help='classifier architecture')
+    parser.add_argument(
+        '--classifier_type',
+        type=str,
+        default='alignment',
+        choices=['alignment', 'phoneme_graph', 'phoneme_graph_no_gat'],
+        help='classifier architecture',
+    )
     parser.add_argument('--hidden_dim', type=int, default=128, help='classifier hidden dimension')
     parser.add_argument('--dropout', type=float, default=0.2, help='classifier dropout')
     parser.add_argument('--segment_frames', type=int, default=4, help='frames per pseudo-phoneme segment')
