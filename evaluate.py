@@ -87,6 +87,21 @@ def calc_cos_dist(feat1,feat2,vshift=15):
     dists=np.asarray(dists)
     return dists
 
+def align_frame_features(visual_feature, audio_feature):
+    """Align visual and audio frame sequences to the same length and keep one-to-one correspondence."""
+    if visual_feature.shape[0] == audio_feature.shape[0]:
+        return visual_feature, audio_feature
+    target_len = min(visual_feature.shape[0], audio_feature.shape[0])
+    if target_len == 0:
+        return visual_feature[:0], audio_feature[:0]
+    if visual_feature.shape[0] != target_len:
+        indices = np.linspace(0, visual_feature.shape[0] - 1, target_len, dtype=int).tolist()
+        visual_feature = visual_feature[indices]
+    if audio_feature.shape[0] != target_len:
+        indices = np.linspace(0, audio_feature.shape[0] - 1, target_len, dtype=int).tolist()
+        audio_feature = audio_feature[indices]
+    return visual_feature, audio_feature
+
 def extract_visual_feature(video_path,max_length):
     transform = avhubert_utils.Compose([
       avhubert_utils.Normalize(0.0, 255.0),
@@ -168,10 +183,15 @@ def extract_alignment_features(mouth_roi_path, wav_path, max_length=50, vshift=1
     visual_feature, audio_feature = extract_audio_visual_features(
         mouth_roi_path, wav_path, max_length=max_length
     )
+    visual_feature, audio_feature = align_frame_features(visual_feature, audio_feature)
     similarity_matrix = calc_cos_dist(
         visual_feature.cpu(), audio_feature.cpu(), vshift=vshift
     )
-    return build_alignment_features(similarity_matrix)
+    return build_alignment_features(
+        visual_feature.cpu().numpy(),
+        audio_feature.cpu().numpy(),
+        similarity_matrix,
+    )
 
 
 def score_alignment_classifier(
@@ -293,7 +313,7 @@ def evaluate_auc(args):
             vshift = int(checkpoint_vshift)
         print(f"Classifier checkpoint: {args.classifier_checkpoint}")
         print(f"Classifier type: {classifier_type}")
-        if classifier_type == "phoneme_graph" and phoneme_dir:
+        if classifier_type in ("phoneme_graph", "phoneme_graph_no_gat") and phoneme_dir:
             print(f"Phoneme alignment dir: {phoneme_dir}")
 
     outputs=[]
@@ -309,7 +329,7 @@ def evaluate_auc(args):
             sim=evaluate_audio_visual_feature(mouth_roi_path,wav_path,max_length,vshift=vshift)
         else:
             phoneme_boundaries = None
-            if classifier_type == "phoneme_graph" and phoneme_dir:
+            if classifier_type in ("phoneme_graph", "phoneme_graph_no_gat") and phoneme_dir:
                 alignment_features = extract_alignment_features(
                     mouth_roi_path, wav_path, max_length=max_length, vshift=vshift
                 )
@@ -357,7 +377,6 @@ if __name__=='__main__':
     parser.add_argument('--ffmpeg', type=str, default='/usr/bin/ffmpeg',
                         help='ffmpeg path')
     args = parser.parse_args()
-
     load_speech_model(args.checkpoint_path)
 
     evaluate_auc(args)
